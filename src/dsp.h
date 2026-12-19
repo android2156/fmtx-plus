@@ -18,6 +18,7 @@ typedef struct {
     float ha;
     float la;
     float comp;
+    float px;
 } Dsp;
 
 void dspinit(Dsp* dsp);

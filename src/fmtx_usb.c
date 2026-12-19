@@ -118,7 +118,7 @@ static bool fmtx_usb_stream(usbd_device* dev, bool on) {
 
 static void fmtx_usb_rx(usbd_device* dev, uint8_t event, uint8_t ep) {
     int16_t input[FMTX_USB_PACKET / 2U];
-    int16_t output[FMTX_USB_PACKET / 12U];
+    int16_t output[FMTX_USB_PACKET / 6U];
     size_t count = 0;
     int32_t n;
     if(event != usbd_evt_eprx) return;
@@ -127,8 +127,8 @@ static void fmtx_usb_rx(usbd_device* dev, uint8_t event, uint8_t ep) {
     for(int32_t i = 0; i < n / 2; i++) {
         fmtx_usb_sum += input[i];
         fmtx_usb_phase++;
-        if(fmtx_usb_phase == 6U) {
-            output[count++] = fmtx_usb_sum / 6;
+        if(fmtx_usb_phase == 3U) {
+            output[count++] = fmtx_usb_sum / 3;
             fmtx_usb_phase = 0;
             fmtx_usb_sum = 0;
         }

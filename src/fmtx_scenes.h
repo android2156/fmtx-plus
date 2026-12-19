@@ -10,6 +10,8 @@ typedef enum {
     FmtxSceneRadioMissing,
     FmtxSceneSettings,
     FmtxSceneVfo,
+    FmtxSceneOffsetMenu,
+    FmtxSceneOffsetEdit,
     ScAbout,
     ScCount,
 } Scn;
@@ -20,6 +22,8 @@ typedef enum {
     FmtxViewRadioDialog,
     FmtxViewSettings,
     FmtxViewVfo,
+    FmtxViewOffsetMenu,
+    FmtxViewOffsetEdit,
     VAbout,
 } ViewId;
 
@@ -34,6 +38,9 @@ typedef enum {
     FmtxSettingsSetFrequency,
     FmtxSettingsSource,
     FmtxSettingsTransmitter,
+    FmtxSettingsShuffle,
+    FmtxSettingsFixExtOffset,
+    FmtxSettingsFixIntOffset,
 } FmtxSettingsItem;
 
 typedef enum {
@@ -60,12 +67,21 @@ typedef struct {
     bool paused;
     bool usb;
     bool usb_ok;
+    bool repeat_one;
+    bool shuffle;
     char filename[256];
 } PlayModel;
 
 typedef struct {
     FmtxVfo* vfo;
 } FmtxVfoViewModel;
+
+typedef struct {
+    uint32_t hz;
+    uint8_t cursor;
+    bool is_ext;
+    bool is_actual;
+} OffsetEditModel;
 
 extern const SceneManagerHandlers scenes;
 extern const char abttext[];
@@ -74,6 +90,8 @@ void playdraw(Canvas* canvas, void* model);
 bool playinput(InputEvent* ev, void* ctx);
 void vfodraw(Canvas* canvas, void* model);
 bool vfoinput(InputEvent* ev, void* ctx);
+void offedit_draw(Canvas* canvas, void* model);
+bool offedit_input(InputEvent* ev, void* ctx);
 void abtback(GuiButtonType b, InputType t, void* ctx);
 
 #endif

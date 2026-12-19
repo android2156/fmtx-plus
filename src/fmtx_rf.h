@@ -15,6 +15,8 @@ typedef enum {
 
 typedef struct {
     uint32_t hz;
+    int32_t ext_offset_hz;
+    int32_t int_offset_hz;
     const uint8_t* regs;
     const SubGhzDevice* device;
     volatile uint16_t head;
@@ -27,6 +29,10 @@ typedef struct {
     volatile uint32_t played_samples;
     int16_t s;
     int32_t err;
+    int32_t err2;
+    int32_t cur_s;
+    int32_t prev_s;
+    int32_t step;
     uint8_t sphase;
     uint8_t sample_decisions;
     uint8_t slot;
@@ -43,6 +49,7 @@ typedef struct {
 void rfinit(Rf* rf, uint32_t hz);
 const uint8_t* rfregs(void);
 void rfselect(Rf* rf, FmtxRadio radio);
+void rfsetoffsets(Rf* rf, int32_t ext_hz, int32_t int_hz);
 bool rfexternal(Rf* rf);
 bool rfstart(Rf* rf);
 bool rfresume(Rf* rf);

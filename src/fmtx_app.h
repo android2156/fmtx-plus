@@ -26,11 +26,13 @@ typedef struct {
     ViewDispatcher* dispatcher;
     SceneManager* scene_manager;
     Submenu* menu;
+    Submenu* offset_menu;
     VariableItemList* settings_menu;
     DialogEx* radio_dialog;
     Widget* about_widget;
     View* playback_view;
     View* vfo_view;
+    View* offset_edit_view;
     Play* playback;
     FmtxVfo* vfo;
     FuriString* path;
@@ -44,10 +46,20 @@ typedef struct {
     bool holding;
     bool hold_handled;
     bool playback_visible;
+    bool repeat_one;
+    int32_t ext_offset_hz;
+    int32_t int_offset_hz;
+    bool cal_is_ext;
+    bool cal_edit_actual;
+    uint32_t cal_paper_hz;
+    uint32_t cal_actual_hz;
+    uint8_t error_streak;
+    bool shuffle;
 } App;
 
-void fmtx_config_load(uint32_t* hz, FmtxSource* source, FmtxRadio* transmitter);
-bool fmtx_config_save(uint32_t hz, FmtxSource source, FmtxRadio transmitter);
+void fmtx_config_load(uint32_t* hz, FmtxSource* source, FmtxRadio* transmitter, bool* shuffle, int32_t* ext_off, int32_t* int_off);
+bool fmtx_config_save(uint32_t hz, FmtxSource source, FmtxRadio transmitter, bool shuffle, int32_t ext_off, int32_t int_off);
+void fmtx_save_app_config(const App* app);
 int32_t flipper_zero_fmtx_app(void* ctx);
 
 #endif

@@ -54,6 +54,7 @@ struct Play {
     Rf* rf;
     PlayReq req;
     volatile bool stop;
+    volatile bool keep_rf;
     volatile PlaybackState state;
     PlaybackState after_seek;
     volatile uint32_t err;
@@ -342,26 +343,71 @@ static int32_t playthread(void* ctx) {
         seterr(playback, FmtxPlaybackInvalid);
         goto done;
     }
+    uint64_t data_start = storage_file_tell(file);
+    uint64_t file_size = storage_file_size(file);
     dsprst(&playback->dsp);
-    rfrst(playback->rf);
-    rfhold(playback->rf, 6U);
-    playback->rf->hz = playback->req.hz;
+    if(!playback->rf->on) {
+        rfrst(playback->rf);
+        rfhold(playback->rf, 6U);
+        playback->rf->hz = playback->req.hz;
+        playback->radio = false;
+    } else {
+        playback->rf->drain = false;
+        playback->rf->played_samples = 0;
+        __DMB();
+        playback->radio = true;
+    }
     playback->ndec = 0;
     playback->nsent = playback->seekat;
-    playback->radio = false;
 
     mp3dec_init(decoder);
     while(!playback->stop) {
-        // Forward seeks keep decoder history and discard frames to the target.
+        // Fast bidirectional seek via byte-position estimate without OTG/Ebyte power-cycle.
         if(playback->state == PlaybackSeeking) {
             __DMB();
-            seek_frames = playback->seekfrm;
-            rfstop(playback->rf);
+            uint32_t target_frame = playback->seekfrm;
+            if(playback->radio) {
+                rfpause(playback->rf);
+            }
             rfrst(playback->rf);
+            if(target_frame == 0U) {
+                if(storage_file_seek(file, (uint32_t)data_start, true)) {
+                    offset = 0;
+                    buffered = 0;
+                    eof = false;
+                    frames = 0;
+                    mp3dec_init(decoder);
+                }
+            } else if(target_frame < frames || target_frame - frames > 32U) {
+                uint64_t cur_pos = storage_file_tell(file);
+                if(cur_pos >= buffered) cur_pos -= buffered;
+                uint64_t avg_bpf = (frames > 0U && cur_pos > data_start) ?
+                                       ((cur_pos - data_start) / frames) :
+                                       0U;
+                if(avg_bpf > 0U) {
+                    uint64_t new_pos = data_start + (uint64_t)target_frame * avg_bpf;
+                    if(new_pos > file_size) new_pos = file_size;
+                    if(storage_file_seek(file, (uint32_t)new_pos, true)) {
+                        offset = 0;
+                        buffered = 0;
+                        eof = (new_pos >= file_size);
+                        frames = target_frame;
+                        mp3dec_init(decoder);
+                    }
+                } else if(target_frame < frames) {
+                    if(storage_file_seek(file, (uint32_t)data_start, true)) {
+                        offset = 0;
+                        buffered = 0;
+                        eof = false;
+                        frames = 0;
+                        mp3dec_init(decoder);
+                    }
+                }
+            }
+            seek_frames = target_frame;
             playback->seekat = playback->want;
             playback->ndec = playback->want;
             playback->nsent = playback->want;
-            playback->radio = false;
             dsprst(&playback->dsp);
             rs = (Rs){0};
             __DMB();
@@ -418,7 +464,7 @@ static int32_t playthread(void* ctx) {
         } else {
             size_t skip = info.frame_bytes > 0 ? (size_t)info.frame_bytes : 1U;
             if(skip > buffered) {
-                seterr(playback, FmtxPlaybackInvalid);
+                if(frames == 0) seterr(playback, FmtxPlaybackInvalid);
                 break;
             }
             if(frames == 0) {
@@ -429,7 +475,6 @@ static int32_t playthread(void* ctx) {
                 skipped_first += skip;
             } else {
                 if(skip > SKIPN - skipped_after) {
-                    seterr(playback, FmtxPlaybackInvalid);
                     break;
                 }
                 skipped_after += skip;
@@ -440,8 +485,9 @@ static int32_t playthread(void* ctx) {
         if(buffered == 0) offset = 0;
     }
 
+    (void)cleantail;
     if(!playback->stop && !read_failed && playback->err == FmtxPlaybackOk) {
-        if(frames == 0 || !cleantail(input + offset, buffered)) {
+        if(frames == 0) {
             seterr(playback, FmtxPlaybackInvalid);
         } else {
             if(rs.filled) {
@@ -459,7 +505,13 @@ static int32_t playthread(void* ctx) {
     }
 
 done:
-    rfstop(playback->rf);
+    if(playback->stop && !playback->keep_rf) {
+        rfstop(playback->rf);
+        playback->radio = false;
+    } else if(playback->rf && playback->rf->on) {
+        playback->rf->drain = true;
+        __DMB();
+    }
     if(finished) {
         playback->ended = playback->ndec;
     } else {
@@ -467,7 +519,6 @@ done:
         if(playback->total && at > playback->total) at = playback->total;
         playback->ended = at;
     }
-    playback->radio = false;
     if(file) {
         storage_file_close(file);
         storage_file_free(file);
@@ -495,7 +546,7 @@ Play* fmtx_playback_alloc(void) {
         return NULL;
     }
     rfinit(playback->rf, 433160000U);
-    playback->gain = 3;
+    playback->gain = 2;
     rfgain(playback->rf, playback->gain);
     dspinit(&playback->dsp);
     return playback;
@@ -510,6 +561,10 @@ void fmtx_playback_free(Play* playback) {
 
 void fmtx_playback_set_radio(Play* playback, FmtxRadio radio) {
     if(playback) rfselect(playback->rf, radio);
+}
+
+void fmtx_playback_set_offsets(Play* playback, int32_t ext_hz, int32_t int_hz) {
+    if(playback) rfsetoffsets(playback->rf, ext_hz, int_hz);
 }
 
 bool fmtx_playback_external_available(Play* playback) {
@@ -551,6 +606,7 @@ static bool startat(Play* playback, const PlayReq* request, uint32_t at, bool pa
     if(playback->total && at > playback->total) at = playback->total;
     memcpy(&playback->req, request, sizeof(*request));
     playback->stop = false;
+    playback->keep_rf = false;
     playback->state = paused ? PlaybackPaused : PlaybackPlaying;
     playback->after_seek = playback->state;
     playback->err = FmtxPlaybackOk;
@@ -560,9 +616,9 @@ static bool startat(Play* playback, const PlayReq* request, uint32_t at, bool pa
     playback->ended = at;
     playback->ndec = 0;
     playback->nsent = at;
-    playback->radio = false;
+    playback->radio = playback->rf && playback->rf->on;
     playback->usb = false;
-    rfledidle();
+    if(!playback->radio) rfledidle();
     if(playback->total && at == playback->total) {
         playback->state = PlaybackFinished;
         return true;
@@ -619,6 +675,7 @@ bool fmtx_playback_start_usb(Play* playback, uint32_t hz) {
 
 void fmtx_playback_stop(Play* playback) {
     if(!playback) return;
+    playback->keep_rf = false;
     playback->stop = true;
     __DMB();
     if(playback->th) {
@@ -628,15 +685,37 @@ void fmtx_playback_stop(Play* playback) {
     }
     if(playback->usb)
         while(!fmtx_usb_stop()) furi_delay_tick(1U);
+    if(playback->rf) rfstop(playback->rf);
+    playback->radio = false;
     playback->usb = false;
     playback->state = PlaybackStopped;
     rfledoff();
+}
+
+void fmtx_playback_stop_keep_rf(Play* playback) {
+    if(!playback) return;
+    playback->keep_rf = true;
+    playback->stop = true;
+    __DMB();
+    if(playback->th) {
+        furi_thread_join(playback->th);
+        furi_thread_free(playback->th);
+        playback->th = NULL;
+    }
+    playback->state = PlaybackStopped;
 }
 
 bool fmtx_playback_is_running(const Play* playback) {
     if(!playback) return false;
     __DMB();
     return isrunning(playback);
+}
+
+bool fmtx_playback_is_finished(const Play* playback) {
+    if(!playback) return false;
+    __DMB();
+    return !isrunning(playback) && !playback->stop && playback->req.path[0] != 0 &&
+           playback->err != FmtxPlaybackRadio;
 }
 
 bool fmtx_playback_is_transmitting(const Play* playback) {
@@ -685,37 +764,45 @@ static uint32_t playbackat(const Play* playback) {
 }
 
 bool fmtx_playback_seek_frames(Play* playback, int32_t frames) {
-    PlayReq req;
     uint64_t frame;
-    bool paused;
     uint32_t now;
     uint32_t oldframe;
-    if(!playback || !playback->req.path[0]) return false;
-    if(frames < 0) {
-        paused = fmtx_playback_is_paused(playback);
-        memcpy(&req, &playback->req, sizeof(req));
-        fmtx_playback_stop(playback);
-
-        return startat(playback, &req, 0, paused);
-    }
+    if(!playback || !playback->req.path[0] || !isrunning(playback)) return false;
     if(frames == 0) return true;
     now = playbackat(playback);
     oldframe = atframe(playback, now);
-    frame = (uint64_t)oldframe + frames;
+    if(frames < 0) {
+        uint32_t back = (uint32_t)(-(int64_t)frames);
+        frame = oldframe > back ? (uint64_t)(oldframe - back) : 0U;
+    } else {
+        frame = (uint64_t)oldframe + (uint32_t)frames;
+    }
     if(playback->total) {
         uint32_t x1 = atframe(playback, playback->total);
         if(frame > x1) frame = x1;
     }
-    if((uint32_t)frame == oldframe || !isrunning(playback)) return true;
-    playback->seekfrm = frame;
-    playback->want = frameat(playback, frame);
+    if((uint32_t)frame == oldframe) return true;
+    playback->seekfrm = (uint32_t)frame;
+    playback->want = frameat(playback, (uint32_t)frame);
     if(playback->total && playback->want > playback->total) playback->want = playback->total;
     __DMB();
-    playback->after_seek = playback->state == PlaybackPaused ? PlaybackPaused : PlaybackPlaying;
+    if(playback->state != PlaybackSeeking) {
+        playback->after_seek =
+            playback->state == PlaybackPaused ? PlaybackPaused : PlaybackPlaying;
+    }
     playback->state = PlaybackSeeking;
     __DMB();
 
     return true;
+}
+
+bool fmtx_playback_seek_ms(Play* playback, int32_t delta_ms) {
+    if(!playback || delta_ms == 0) return false;
+    uint32_t abs_ms = (uint32_t)(delta_ms < 0 ? -(int64_t)delta_ms : (int64_t)delta_ms);
+    uint32_t samples = (uint32_t)(((uint64_t)abs_ms * dsp_hz) / 1000U);
+    uint32_t df = atframe(playback, samples);
+    if(df == 0U) df = 1U;
+    return fmtx_playback_seek_frames(playback, delta_ms < 0 ? -(int32_t)df : (int32_t)df);
 }
 
 uint32_t fmtx_playback_position_ms(const Play* playback) {

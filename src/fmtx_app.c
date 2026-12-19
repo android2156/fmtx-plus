@@ -8,7 +8,7 @@
 #include <toolbox/saved_struct.h>
 
 #define FMTX_CONFIG_MAGIC 100000U
-#define FMTX_CONFIG_VERSION 2U
+#define FMTX_CONFIG_VERSION 4U
 
 static bool custev(void* ctx, uint32_t event) {
     App* app = ctx;
@@ -41,27 +41,57 @@ static bool startup_animation_due(void) {
     return true;
 }
 
-void fmtx_config_load(uint32_t* hz, FmtxSource* source, FmtxRadio* transmitter) {
-    uint8_t data[11];
+static int32_t clamp_offset_hz(int32_t off) {
+    if(off < -50000) return -50000;
+    if(off > 50000) return 50000;
+    return off;
+}
+
+static int32_t read_i32_le(const uint8_t* p) {
+    uint32_t u = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+                 ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+    return (int32_t)u;
+}
+
+void fmtx_config_load(
+    uint32_t* hz,
+    FmtxSource* source,
+    FmtxRadio* transmitter,
+    bool* shuffle,
+    int32_t* ext_off,
+    int32_t* int_off) {
+    uint8_t data[20];
     Storage* storage = furi_record_open(RECORD_STORAGE);
     File* file = storage ? storage_file_alloc(storage) : NULL;
     *hz = fmtx_vfo_default_frequency();
     *source = FmtxSourceMp3;
     *transmitter = FmtxRadioAuto;
+    if(shuffle) *shuffle = false;
+    if(ext_off) *ext_off = 0;
+    if(int_off) *int_off = 0;
     if(file &&
        storage_file_open(file, APP_DATA_PATH("config.bin"), FSAM_READ, FSOM_OPEN_EXISTING)) {
-        if(storage_file_size(file) == sizeof(data) &&
-           storage_file_read(file, data, sizeof(data)) == sizeof(data)) {
+        uint64_t sz = storage_file_size(file);
+        if((sz == 11U || sz == 12U || sz == 20U) &&
+           storage_file_read(file, data, (size_t)sz) == (size_t)sz) {
             uint32_t magic = data[0] | ((uint32_t)data[1] << 8) | ((uint32_t)data[2] << 16) |
                              ((uint32_t)data[3] << 24);
             uint32_t saved_hz = data[5] | ((uint32_t)data[6] << 8) |
                                 ((uint32_t)data[7] << 16) | ((uint32_t)data[8] << 24);
-            if(magic == FMTX_CONFIG_MAGIC && data[4] == FMTX_CONFIG_VERSION &&
+            bool ver_ok = (sz == 11U && data[4] == 2U) ||
+                          (sz == 12U && data[4] == 3U) ||
+                          (sz == 20U && data[4] == 4U);
+            if(magic == FMTX_CONFIG_MAGIC && ver_ok &&
                fmtx_vfo_frequency_valid(saved_hz) && data[9] <= FmtxSourceUsb &&
                data[10] <= FmtxRadioInternal) {
                 *hz = saved_hz;
                 *source = data[9];
                 *transmitter = data[10];
+                if(shuffle && sz >= 12U) *shuffle = (data[11] != 0);
+                if(sz == 20U) {
+                    if(ext_off) *ext_off = clamp_offset_hz(read_i32_le(&data[12]));
+                    if(int_off) *int_off = clamp_offset_hz(read_i32_le(&data[16]));
+                }
             }
         }
         storage_file_close(file);
@@ -70,19 +100,36 @@ void fmtx_config_load(uint32_t* hz, FmtxSource* source, FmtxRadio* transmitter) 
     if(storage) furi_record_close(RECORD_STORAGE);
 }
 
-bool fmtx_config_save(uint32_t hz, FmtxSource source, FmtxRadio transmitter) {
-    uint8_t data[11] = {
+bool fmtx_config_save(
+    uint32_t hz,
+    FmtxSource source,
+    FmtxRadio transmitter,
+    bool shuffle,
+    int32_t ext_off,
+    int32_t int_off) {
+    uint32_t uext = (uint32_t)clamp_offset_hz(ext_off);
+    uint32_t uintv = (uint32_t)clamp_offset_hz(int_off);
+    uint8_t data[20] = {
         (uint8_t)FMTX_CONFIG_MAGIC,
         (uint8_t)(FMTX_CONFIG_MAGIC >> 8),
         (uint8_t)(FMTX_CONFIG_MAGIC >> 16),
         (uint8_t)(FMTX_CONFIG_MAGIC >> 24),
         FMTX_CONFIG_VERSION,
-        hz,
-        hz >> 8,
-        hz >> 16,
-        hz >> 24,
-        source,
-        transmitter,
+        (uint8_t)hz,
+        (uint8_t)(hz >> 8),
+        (uint8_t)(hz >> 16),
+        (uint8_t)(hz >> 24),
+        (uint8_t)source,
+        (uint8_t)transmitter,
+        shuffle ? 1U : 0U,
+        (uint8_t)uext,
+        (uint8_t)(uext >> 8),
+        (uint8_t)(uext >> 16),
+        (uint8_t)(uext >> 24),
+        (uint8_t)uintv,
+        (uint8_t)(uintv >> 8),
+        (uint8_t)(uintv >> 16),
+        (uint8_t)(uintv >> 24),
     };
     bool ok = false;
     Storage* storage;
@@ -104,6 +151,17 @@ bool fmtx_config_save(uint32_t hz, FmtxSource source, FmtxRadio transmitter) {
     return ok;
 }
 
+void fmtx_save_app_config(const App* app) {
+    if(!app) return;
+    (void)fmtx_config_save(
+        app->frequency_hz,
+        app->source,
+        app->transmitter,
+        app->shuffle,
+        app->ext_offset_hz,
+        app->int_offset_hz);
+}
+
 static App* appnew(void) {
     App* app = calloc(1, sizeof(App));
     if(!app) return NULL;
@@ -111,28 +169,32 @@ static App* appnew(void) {
     app->dialogs = furi_record_open(RECORD_DIALOGS);
     app->dispatcher = view_dispatcher_alloc();
     app->menu = submenu_alloc();
+    app->offset_menu = submenu_alloc();
     app->settings_menu = variable_item_list_alloc();
     app->radio_dialog = dialog_ex_alloc();
     app->about_widget = widget_alloc();
     app->playback_view = view_alloc();
     app->vfo_view = view_alloc();
+    app->offset_edit_view = view_alloc();
     app->playback = fmtx_playback_alloc();
     app->vfo = fmtx_vfo_alloc();
     app->path = furi_string_alloc_set(APP_ASSETS_PATH("0-chiptune.mp3"));
-    fmtx_config_load(&app->frequency_hz, &app->source, &app->transmitter);
+    fmtx_config_load(&app->frequency_hz, &app->source, &app->transmitter, &app->shuffle, &app->ext_offset_hz, &app->int_offset_hz);
     if(app->gui && app->dialogs && app->dispatcher && app->menu && app->settings_menu &&
        app->radio_dialog && app->about_widget && app->playback_view && app->vfo_view &&
-       app->playback && app->vfo && app->path)
+       app->offset_menu && app->offset_edit_view && app->playback && app->vfo && app->path)
         app->scene_manager = scene_manager_alloc(&scenes, app);
     if(!app->scene_manager) {
         if(app->path) furi_string_free(app->path);
         fmtx_vfo_free(app->vfo);
         fmtx_playback_free(app->playback);
+        if(app->offset_edit_view) view_free(app->offset_edit_view);
         if(app->vfo_view) view_free(app->vfo_view);
         if(app->playback_view) view_free(app->playback_view);
         if(app->about_widget) widget_free(app->about_widget);
         if(app->radio_dialog) dialog_ex_free(app->radio_dialog);
         if(app->settings_menu) variable_item_list_free(app->settings_menu);
+        if(app->offset_menu) submenu_free(app->offset_menu);
         if(app->menu) submenu_free(app->menu);
         if(app->dispatcher) view_dispatcher_free(app->dispatcher);
         if(app->dialogs) furi_record_close(RECORD_DIALOGS);
@@ -152,6 +214,11 @@ static App* appnew(void) {
     view_set_draw_callback(app->vfo_view, vfodraw);
     view_set_input_callback(app->vfo_view, vfoinput);
     view_set_context(app->vfo_view, app);
+    view_allocate_model(app->offset_edit_view, ViewModelTypeLocking, sizeof(OffsetEditModel));
+    view_set_draw_callback(app->offset_edit_view, offedit_draw);
+    view_set_input_callback(app->offset_edit_view, offedit_input);
+    view_set_context(app->offset_edit_view, app);
+    fmtx_playback_set_offsets(app->playback, app->ext_offset_hz, app->int_offset_hz);
     widget_add_text_scroll_element(app->about_widget, 0, 0, 128, 52, abttext);
     widget_add_button_element(app->about_widget, GuiButtonTypeLeft, "Back", abtback, app);
     view_dispatcher_set_event_callback_context(app->dispatcher, app);
@@ -165,6 +232,8 @@ static App* appnew(void) {
     view_dispatcher_add_view(
         app->dispatcher, FmtxViewRadioDialog, dialog_ex_get_view(app->radio_dialog));
     view_dispatcher_add_view(app->dispatcher, FmtxViewVfo, app->vfo_view);
+    view_dispatcher_add_view(app->dispatcher, FmtxViewOffsetMenu, submenu_get_view(app->offset_menu));
+    view_dispatcher_add_view(app->dispatcher, FmtxViewOffsetEdit, app->offset_edit_view);
     view_dispatcher_add_view(app->dispatcher, VAbout, widget_get_view(app->about_widget));
     view_dispatcher_attach_to_gui(app->dispatcher, app->gui, ViewDispatcherTypeFullscreen);
 
@@ -178,16 +247,20 @@ static void appfree(App* app) {
     view_dispatcher_remove_view(app->dispatcher, VPlay);
     view_dispatcher_remove_view(app->dispatcher, FmtxViewSettings);
     view_dispatcher_remove_view(app->dispatcher, FmtxViewRadioDialog);
+    view_dispatcher_remove_view(app->dispatcher, FmtxViewOffsetEdit);
+    view_dispatcher_remove_view(app->dispatcher, FmtxViewOffsetMenu);
     view_dispatcher_remove_view(app->dispatcher, FmtxViewVfo);
     view_dispatcher_remove_view(app->dispatcher, VAbout);
     scene_manager_free(app->scene_manager);
     view_dispatcher_free(app->dispatcher);
     submenu_free(app->menu);
+    submenu_free(app->offset_menu);
     variable_item_list_free(app->settings_menu);
     dialog_ex_free(app->radio_dialog);
     widget_free(app->about_widget);
     view_free(app->playback_view);
     view_free(app->vfo_view);
+    view_free(app->offset_edit_view);
     fmtx_playback_free(app->playback);
     fmtx_vfo_free(app->vfo);
     furi_string_free(app->path);

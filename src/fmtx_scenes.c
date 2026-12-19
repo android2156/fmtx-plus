@@ -4,6 +4,7 @@
 #include <furi_hal.h>
 #include <gui/elements.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <storage/storage.h>
 
@@ -218,6 +219,8 @@ void playdraw(Canvas* canvas, void* model) {
     canvas_draw_str_aligned(canvas, 64, 48, AlignCenter, AlignBottom, frequency);
     drawtriangle(canvas, 5, 55, true);
     canvas_draw_str(canvas, 12, 62, g);
+    canvas_draw_str_aligned(
+        canvas, 58, 62, AlignCenter, AlignBottom, m->repeat_one ? "[1]" : m->shuffle ? "[RND]" : "[ALL]");
     drawtriangle(canvas, 119 - canvas_string_width(canvas, f), 55, false);
     canvas_draw_str_aligned(canvas, 126, 62, AlignRight, AlignBottom, f);
 }
@@ -253,6 +256,8 @@ static bool startsong(App* app, bool paused) {
     m->tx = fmtx_playback_is_transmitting(app->playback);
     m->paused = ok && fmtx_playback_is_paused(app->playback);
     m->usb = false;
+    m->repeat_one = app->repeat_one;
+    m->shuffle = app->shuffle;
     strlcpy(m->filename, slash ? slash + 1 : path, sizeof(m->filename));
     if(m->paused) app->pause_started = furi_get_tick();
     view_commit_model(app->playback_view, true);
@@ -260,63 +265,85 @@ static bool startsong(App* app, bool paused) {
     return ok;
 }
 
-static bool movesong(App* app, int move) {
+typedef struct {
     char folder[256];
     char current[256];
     char name[256];
-    char first[256] = "";
-    char last[256] = "";
-    char prev[256] = "";
-    char next[256] = "";
+    char first[256];
+    char last[256];
+    char prev[256];
+    char next[256];
+    char rand_pick[256];
     char chosen[256];
     char path[256];
+} MoveBuf;
+
+static bool movesong(App* app, int move) {
+    MoveBuf* b = calloc(1, sizeof(MoveBuf));
     const char* selected = furi_string_get_cstr(app->path);
     char* slash;
     Storage* storage;
     File* dir;
     bool opened;
     FileInfo info;
+    uint32_t other_count = 0U;
     int n;
 
-    if(strlcpy(folder, selected, sizeof(folder)) >= sizeof(folder)) return false;
-    slash = strrchr(folder, '/');
-    if(!slash || slash == folder) return false;
-    strlcpy(current, slash + 1, sizeof(current));
+    if(!b) return false;
+    if(strlcpy(b->folder, selected, sizeof(b->folder)) >= sizeof(b->folder)) {
+        free(b);
+        return false;
+    }
+    slash = strrchr(b->folder, '/');
+    if(!slash || slash == b->folder) {
+        free(b);
+        return false;
+    }
+    strlcpy(b->current, slash + 1, sizeof(b->current));
     *slash = 0;
+    fmtx_playback_stop_keep_rf(app->playback);
     storage = furi_record_open(RECORD_STORAGE);
     dir = storage ? storage_file_alloc(storage) : NULL;
-    opened = dir && storage_dir_open(dir, folder);
-    // Find both neighbours and wrap targets without keeping a directory list.
-    while(opened && storage_dir_read(dir, &info, name, sizeof(name))) {
-        if((info.flags & FSF_DIRECTORY) || !ismp3(name)) continue;
-        if(!first[0] || strcmp(name, first) < 0) strlcpy(first, name, sizeof(first));
-        if(!last[0] || strcmp(name, last) > 0) strlcpy(last, name, sizeof(last));
-        if(strcmp(name, current) < 0 && (!prev[0] || strcmp(name, prev) > 0))
-            strlcpy(prev, name, sizeof(prev));
-        if(strcmp(name, current) > 0 && (!next[0] || strcmp(name, next) < 0))
-            strlcpy(next, name, sizeof(next));
+    opened = dir && storage_dir_open(dir, b->folder);
+    // Neighbours + wrap targets + uniform random pick (reservoir sampling, O(1) RAM).
+    while(opened && storage_dir_read(dir, &info, b->name, sizeof(b->name))) {
+        if((info.flags & FSF_DIRECTORY) || !ismp3(b->name)) continue;
+        if(!b->first[0] || strcmp(b->name, b->first) < 0)
+            strlcpy(b->first, b->name, sizeof(b->first));
+        if(!b->last[0] || strcmp(b->name, b->last) > 0)
+            strlcpy(b->last, b->name, sizeof(b->last));
+        if(strcmp(b->name, b->current) < 0 && (!b->prev[0] || strcmp(b->name, b->prev) > 0))
+            strlcpy(b->prev, b->name, sizeof(b->prev));
+        if(strcmp(b->name, b->current) > 0 && (!b->next[0] || strcmp(b->name, b->next) < 0))
+            strlcpy(b->next, b->name, sizeof(b->next));
+        if(app->shuffle && strcmp(b->name, b->current) != 0) {
+            other_count++;
+            if((furi_hal_random_get() % other_count) == 0U)
+                strlcpy(b->rand_pick, b->name, sizeof(b->rand_pick));
+        }
     }
     if(dir) {
         storage_dir_close(dir);
         storage_file_free(dir);
     }
     if(storage) furi_record_close(RECORD_STORAGE);
-    if(!first[0]) return false;
-    strlcpy(chosen, move < 0 ? prev[0] ? prev : last : next[0] ? next : first, sizeof(chosen));
-    n = snprintf(path, sizeof(path), "%s/%s", folder, chosen);
-    if(n < 0 || (size_t)n >= sizeof(path)) return false;
-    fmtx_playback_stop(app->playback);
-    furi_string_set_str(app->path, path);
+    if(!b->first[0]) {
+        free(b);
+        return startsong(app, false);
+    }
+    if(app->shuffle && b->rand_pick[0]) {
+        strlcpy(b->chosen, b->rand_pick, sizeof(b->chosen));
+    } else {
+        strlcpy(
+            b->chosen,
+            move < 0 ? (b->prev[0] ? b->prev : b->last) : (b->next[0] ? b->next : b->first),
+            sizeof(b->chosen));
+    }
+    n = snprintf(b->path, sizeof(b->path), "%s/%s", b->folder, b->chosen);
+    if(n >= 0 && (size_t)n < sizeof(b->path)) furi_string_set_str(app->path, b->path);
+    free(b);
 
-    return startsong(app, true);
-}
-
-static void checkhold(App* app) {
-    if(!app->holding || app->hold_handled) return;
-    if(furi_get_tick() - app->hold_started < furi_ms_to_ticks(2000U)) return;
-    // Suppress the short seek event which follows a handled hold.
-    app->hold_handled = true;
-    (void)movesong(app, app->held_key == InputKeyLeft ? -1 : 1);
+    return startsong(app, false);
 }
 
 bool playinput(InputEvent* ev, void* ctx) {
@@ -333,27 +360,32 @@ bool playinput(InputEvent* ev, void* ctx) {
             app->holding = true;
             app->hold_handled = false;
         } else if(ev->type == InputTypeLong || ev->type == InputTypeRepeat) {
-            checkhold(app);
-        } else if(ev->type == InputTypeRelease) {
-            checkhold(app);
-            app->holding = false;
-        } else if(ev->type == InputTypeShort) {
-            if(!app->hold_handled) {
-                if(ev->key == InputKeyLeft && fmtx_playback_is_paused(app->playback) &&
-                   fmtx_playback_position_ms(app->playback) == 0)
-                    (void)movesong(app, -1);
-                else
-                    (void)fmtx_playback_seek_frames(
-                        app->playback, ev->key == InputKeyLeft ? -1 : 128);
-            }
+            app->hold_handled = true;
+            (void)fmtx_playback_seek_ms(
+                app->playback, ev->key == InputKeyLeft ? -5000 : 5000);
             m = view_get_model(app->playback_view);
             m->elapsed_ms = fmtx_playback_position_ms(app->playback);
             m->tx = fmtx_playback_is_transmitting(app->playback);
             m->paused = fmtx_playback_is_paused(app->playback);
             view_commit_model(app->playback_view, true);
+        } else if(ev->type == InputTypeRelease) {
+            app->holding = false;
+        } else if(ev->type == InputTypeShort) {
+            if(!app->hold_handled) {
+                app->error_streak = 0;
+                (void)movesong(app, ev->key == InputKeyLeft ? -1 : 1);
+            }
         } else {
             return false;
         }
+        return true;
+    }
+    if(ev->key == InputKeyUp && ev->type == InputTypeLong) {
+        if(app->source == FmtxSourceUsb) return false;
+        app->repeat_one = !app->repeat_one;
+        m = view_get_model(app->playback_view);
+        m->repeat_one = app->repeat_one;
+        view_commit_model(app->playback_view, true);
         return true;
     }
     if(ev->type != InputTypeShort) return false;
@@ -393,7 +425,7 @@ bool vfoinput(InputEvent* ev, void* ctx) {
     view_commit_model(app->vfo_view, h);
     if(ok) {
         app->frequency_hz = fmtx_vfo_frequency(app->vfo);
-        (void)fmtx_config_save(app->frequency_hz, app->source, app->transmitter);
+        fmtx_save_app_config(app);
         view_dispatcher_send_custom_event(app->dispatcher, FmtxVfoDone);
     }
     return h;
@@ -542,6 +574,7 @@ static void mainout(void* ctx) {
 static void playin(void* ctx) {
     App* app = ctx;
     app->playback_visible = true;
+    app->error_streak = 0;
     if(app->source == FmtxSourceUsb) {
         PlayModel* m = view_get_model(app->playback_view);
         (void)fmtx_playback_start_usb(app->playback, app->frequency_hz);
@@ -565,6 +598,21 @@ static bool playev(void* ctx, SceneManagerEvent ev) {
         return true;
     }
     if(ev.type == SceneManagerEventTypeTick && app->playback_visible) {
+        if(app->source == FmtxSourceMp3 && fmtx_playback_is_finished(app->playback)) {
+            if(fmtx_playback_position_ms(app->playback) < 500U) {
+                app->error_streak++;
+            } else {
+                app->error_streak = 0;
+            }
+            if(app->error_streak < 5U) {
+                if(app->repeat_one) {
+                    fmtx_playback_stop_keep_rf(app->playback);
+                    if(startsong(app, false)) return true;
+                } else {
+                    if(movesong(app, 1)) return true;
+                }
+            }
+        }
         PlayModel* m = view_get_model(app->playback_view);
         bool paused = fmtx_playback_is_paused(app->playback);
         if(paused && !m->paused) app->pause_started = furi_get_tick();
@@ -589,24 +637,297 @@ static void playout(void* ctx) {
 
 static const char* source_names[] = {"MP3", "USB"};
 static const char* transmitter_names[] = {"Auto", "External", "Internal"};
+static const char* shuffle_names[] = {"Off", "On"};
+
+static void shufflecb(VariableItem* item) {
+    App* app = variable_item_get_context(item);
+    app->shuffle = variable_item_get_current_value_index(item) != 0U;
+    variable_item_set_current_value_text(item, shuffle_names[app->shuffle ? 1 : 0]);
+    fmtx_save_app_config(app);
+}
 
 static void sourcecb(VariableItem* item) {
     App* app = variable_item_get_context(item);
     app->source = variable_item_get_current_value_index(item);
     variable_item_set_current_value_text(item, source_names[app->source]);
-    (void)fmtx_config_save(app->frequency_hz, app->source, app->transmitter);
+    fmtx_save_app_config(app);
 }
 
 static void transmittercb(VariableItem* item) {
     App* app = variable_item_get_context(item);
     app->transmitter = variable_item_get_current_value_index(item);
     variable_item_set_current_value_text(item, transmitter_names[app->transmitter]);
-    (void)fmtx_config_save(app->frequency_hz, app->source, app->transmitter);
+    fmtx_save_app_config(app);
+}
+
+
+typedef enum {
+    OffMenuPaper,
+    OffMenuActual,
+    OffMenuCalc,
+    OffMenuReset,
+} OffsetMenuId;
+
+typedef enum {
+    OffEditDone,
+    OffEditCancel,
+} OffsetEditEvent;
+
+static void fmt_offset_short(int32_t off_hz, char* buf, size_t n) {
+    if(off_hz == 0) {
+        snprintf(buf, n, "0 Hz");
+        return;
+    }
+    char sign = off_hz > 0 ? '+' : '-';
+    int32_t a = off_hz > 0 ? off_hz : -off_hz;
+    if(a >= 1000) {
+        snprintf(buf, n, "%c%ld.%ldk", sign, (long)(a / 1000), (long)((a % 1000) / 100));
+    } else {
+        snprintf(buf, n, "%c%ldHz", sign, (long)a);
+    }
+}
+
+static int32_t calc_offset_hz(uint32_t paper_hz, uint32_t actual_hz) {
+    int64_t diff = (int64_t)paper_hz - (int64_t)actual_hz;
+    if(diff < -50000LL) diff = -50000LL;
+    if(diff > 50000LL) diff = 50000LL;
+    return (int32_t)diff;
+}
+
+static void offedit_digits_from_hz(uint32_t hz, uint8_t d[7]) {
+    uint32_t v = hz / 100U;
+    for(int i = 6; i >= 0; i--) {
+        d[i] = (uint8_t)(v % 10U);
+        v /= 10U;
+    }
+}
+
+static uint32_t offedit_hz_from_digits(const uint8_t d[7]) {
+    uint32_t v = 0;
+    for(int i = 0; i < 7; i++) {
+        v = v * 10U + d[i];
+    }
+    uint32_t hz = v * 100U;
+    if(hz < 300000000U) hz = 300000000U;
+    if(hz > 928000000U) hz = 928000000U;
+    return hz;
+}
+
+void offedit_draw(Canvas* canvas, void* model) {
+    OffsetEditModel* m = model;
+    uint8_t d[7];
+    char title[32];
+    char ch[2] = {0, 0};
+    offedit_digits_from_hz(m->hz, d);
+
+    canvas_clear(canvas);
+    canvas_set_font(canvas, FontPrimary);
+    snprintf(
+        title,
+        sizeof(title),
+        "%s %s (MHz)",
+        m->is_ext ? "Ext" : "Int",
+        m->is_actual ? "Actual" : "Paper");
+    canvas_draw_str_aligned(canvas, 64, 1, AlignCenter, AlignTop, title);
+
+    canvas_set_font(canvas, FontBigNumbers);
+    static const uint8_t x_box[7] = {6, 22, 38, 60, 76, 92, 108};
+    for(uint8_t i = 0; i < 7; i++) {
+        uint8_t x = x_box[i];
+        ch[0] = (char)('0' + d[i]);
+        if(i == m->cursor) {
+            canvas_draw_triangle(canvas, x + 7, 17, 5, 3, CanvasDirectionBottomToTop);
+            canvas_draw_triangle(canvas, x + 7, 42, 5, 3, CanvasDirectionTopToBottom);
+            canvas_draw_rbox(canvas, x, 20, 15, 20, 1);
+            canvas_set_color(canvas, ColorWhite);
+            canvas_draw_str_aligned(canvas, x + 7, 30, AlignCenter, AlignCenter, ch);
+            canvas_set_color(canvas, ColorBlack);
+        } else {
+            canvas_draw_str_aligned(canvas, x + 7, 30, AlignCenter, AlignCenter, ch);
+        }
+    }
+    canvas_draw_disc(canvas, 56, 37, 1);
+
+    canvas_set_font(canvas, FontSecondary);
+    canvas_draw_str_aligned(
+        canvas, 64, 54, AlignCenter, AlignTop, "</> pos  ^/v dig  OK save");
+}
+
+bool offedit_input(InputEvent* ev, void* ctx) {
+    App* app = ctx;
+    if(ev->type != InputTypeShort && ev->type != InputTypeRepeat) return false;
+
+    if(ev->key == InputKeyBack) {
+        view_dispatcher_send_custom_event(app->dispatcher, OffEditCancel);
+        return true;
+    }
+
+    if(ev->key == InputKeyOk) {
+        uint32_t chosen = 0;
+        with_view_model(
+            app->offset_edit_view,
+            OffsetEditModel * m,
+            { chosen = m->hz; },
+            false);
+        if(app->cal_edit_actual) {
+            app->cal_actual_hz = chosen;
+        } else {
+            app->cal_paper_hz = chosen;
+        }
+        view_dispatcher_send_custom_event(app->dispatcher, OffEditDone);
+        return true;
+    }
+
+    bool changed = false;
+    with_view_model(
+        app->offset_edit_view,
+        OffsetEditModel * m,
+        {
+            if(ev->key == InputKeyLeft) {
+                m->cursor = (m->cursor == 0) ? 6 : (uint8_t)(m->cursor - 1);
+                changed = true;
+            } else if(ev->key == InputKeyRight) {
+                m->cursor = (m->cursor >= 6) ? 0 : (uint8_t)(m->cursor + 1);
+                changed = true;
+            } else if(ev->key == InputKeyUp || ev->key == InputKeyDown) {
+                uint8_t d[7];
+                offedit_digits_from_hz(m->hz, d);
+                if(ev->key == InputKeyUp) {
+                    d[m->cursor] = (uint8_t)((d[m->cursor] + 1) % 10);
+                } else {
+                    d[m->cursor] = (uint8_t)((d[m->cursor] + 9) % 10);
+                }
+                m->hz = offedit_hz_from_digits(d);
+                changed = true;
+            }
+        },
+        changed);
+    return changed;
+}
+
+static void offmenucb(void* ctx, uint32_t id) {
+    App* app = ctx;
+    view_dispatcher_send_custom_event(app->dispatcher, id);
+}
+
+static void offmenu_rebuild(App* app) {
+    char hdr[32];
+    char off_str[16];
+    char lbl_paper[32];
+    char lbl_actual[32];
+    int32_t cur_off = app->cal_is_ext ? app->ext_offset_hz : app->int_offset_hz;
+    fmt_offset_short(cur_off, off_str, sizeof(off_str));
+    snprintf(hdr, sizeof(hdr), "FIX %s (%s)", app->cal_is_ext ? "Ext" : "Int", off_str);
+    snprintf(
+        lbl_paper,
+        sizeof(lbl_paper),
+        "Paper: %lu.%04lu",
+        (unsigned long)(app->cal_paper_hz / 1000000U),
+        (unsigned long)((app->cal_paper_hz % 1000000U) / 100U));
+    snprintf(
+        lbl_actual,
+        sizeof(lbl_actual),
+        "Actual: %lu.%04lu",
+        (unsigned long)(app->cal_actual_hz / 1000000U),
+        (unsigned long)((app->cal_actual_hz % 1000000U) / 100U));
+
+    submenu_reset(app->offset_menu);
+    submenu_set_header(app->offset_menu, hdr);
+    submenu_add_item(app->offset_menu, lbl_paper, OffMenuPaper, offmenucb, app);
+    submenu_add_item(app->offset_menu, lbl_actual, OffMenuActual, offmenucb, app);
+    submenu_add_item(app->offset_menu, "Calc & Apply", OffMenuCalc, offmenucb, app);
+    submenu_add_item(app->offset_menu, "Reset (0 Hz)", OffMenuReset, offmenucb, app);
+}
+
+static void offmenuin(void* ctx) {
+    App* app = ctx;
+    offmenu_rebuild(app);
+    view_dispatcher_switch_to_view(app->dispatcher, FmtxViewOffsetMenu);
+}
+
+static bool offmenuev(void* ctx, SceneManagerEvent ev) {
+    App* app = ctx;
+    if(ev.type == SceneManagerEventTypeBack) {
+        scene_manager_previous_scene(app->scene_manager);
+        return true;
+    }
+    if(ev.type != SceneManagerEventTypeCustom) return false;
+    if(ev.event == OffMenuPaper) {
+        app->cal_edit_actual = false;
+        scene_manager_next_scene(app->scene_manager, FmtxSceneOffsetEdit);
+        return true;
+    }
+    if(ev.event == OffMenuActual) {
+        app->cal_edit_actual = true;
+        scene_manager_next_scene(app->scene_manager, FmtxSceneOffsetEdit);
+        return true;
+    }
+    if(ev.event == OffMenuCalc) {
+        int32_t off = calc_offset_hz(app->cal_paper_hz, app->cal_actual_hz);
+        if(app->cal_is_ext) {
+            app->ext_offset_hz = off;
+        } else {
+            app->int_offset_hz = off;
+        }
+        fmtx_playback_set_offsets(app->playback, app->ext_offset_hz, app->int_offset_hz);
+        fmtx_save_app_config(app);
+        scene_manager_previous_scene(app->scene_manager);
+        return true;
+    }
+    if(ev.event == OffMenuReset) {
+        if(app->cal_is_ext) {
+            app->ext_offset_hz = 0;
+        } else {
+            app->int_offset_hz = 0;
+        }
+        fmtx_playback_set_offsets(app->playback, app->ext_offset_hz, app->int_offset_hz);
+        fmtx_save_app_config(app);
+        scene_manager_previous_scene(app->scene_manager);
+        return true;
+    }
+    return false;
+}
+
+static void offmenuout(void* ctx) {
+    App* app = ctx;
+    submenu_reset(app->offset_menu);
+}
+
+static void offeditin(void* ctx) {
+    App* app = ctx;
+    with_view_model(
+        app->offset_edit_view,
+        OffsetEditModel * m,
+        {
+            m->hz = app->cal_edit_actual ? app->cal_actual_hz : app->cal_paper_hz;
+            m->cursor = 5;
+            m->is_ext = app->cal_is_ext;
+            m->is_actual = app->cal_edit_actual;
+        },
+        true);
+    view_dispatcher_switch_to_view(app->dispatcher, FmtxViewOffsetEdit);
+}
+
+static bool offeditev(void* ctx, SceneManagerEvent ev) {
+    App* app = ctx;
+    if(ev.type == SceneManagerEventTypeBack ||
+       (ev.type == SceneManagerEventTypeCustom &&
+        (ev.event == OffEditDone || ev.event == OffEditCancel))) {
+        scene_manager_previous_scene(app->scene_manager);
+        return true;
+    }
+    return false;
+}
+
+static void offeditout(void* ctx) {
+    UNUSED(ctx);
 }
 
 static void settingscb(void* ctx, uint32_t index) {
     App* app = ctx;
-    if(index == FmtxSettingsSetFrequency)
+    if(index == FmtxSettingsSetFrequency ||
+       index == FmtxSettingsFixExtOffset ||
+       index == FmtxSettingsFixIntOffset)
         view_dispatcher_send_custom_event(app->dispatcher, index);
 }
 
@@ -620,6 +941,18 @@ static void setin(void* ctx) {
     item = variable_item_list_add(app->settings_menu, "Transmitter", 3, transmittercb, app);
     variable_item_set_current_value_index(item, app->transmitter);
     variable_item_set_current_value_text(item, transmitter_names[app->transmitter]);
+    item = variable_item_list_add(app->settings_menu, "Shuffle", 2, shufflecb, app);
+    variable_item_set_current_value_index(item, app->shuffle ? 1 : 0);
+    variable_item_set_current_value_text(item, shuffle_names[app->shuffle ? 1 : 0]);
+    {
+        char off_buf[16];
+        fmt_offset_short(app->ext_offset_hz, off_buf, sizeof(off_buf));
+        item = variable_item_list_add(app->settings_menu, "FIX Ext Offset", 0, NULL, app);
+        variable_item_set_current_value_text(item, off_buf);
+        fmt_offset_short(app->int_offset_hz, off_buf, sizeof(off_buf));
+        item = variable_item_list_add(app->settings_menu, "FIX Int Offset", 0, NULL, app);
+        variable_item_set_current_value_text(item, off_buf);
+    }
     variable_item_list_set_enter_callback(app->settings_menu, settingscb, app);
     view_dispatcher_switch_to_view(app->dispatcher, FmtxViewSettings);
 }
@@ -630,9 +963,22 @@ static bool setev(void* ctx, SceneManagerEvent ev) {
         scene_manager_previous_scene(app->scene_manager);
         return true;
     }
-    if(ev.type == SceneManagerEventTypeCustom && ev.event == FmtxSettingsSetFrequency) {
-        scene_manager_next_scene(app->scene_manager, FmtxSceneVfo);
-        return true;
+    if(ev.type == SceneManagerEventTypeCustom) {
+        if(ev.event == FmtxSettingsSetFrequency) {
+            scene_manager_next_scene(app->scene_manager, FmtxSceneVfo);
+            return true;
+        }
+        if(ev.event == FmtxSettingsFixExtOffset || ev.event == FmtxSettingsFixIntOffset) {
+            app->cal_is_ext = (ev.event == FmtxSettingsFixExtOffset);
+            int32_t cur = app->cal_is_ext ? app->ext_offset_hz : app->int_offset_hz;
+            app->cal_paper_hz = (app->frequency_hz / 100U) * 100U;
+            int64_t act = (int64_t)app->cal_paper_hz - (int64_t)cur;
+            if(act < 300000000LL) act = 300000000LL;
+            if(act > 928000000LL) act = 928000000LL;
+            app->cal_actual_hz = (uint32_t)((act / 100LL) * 100LL);
+            scene_manager_next_scene(app->scene_manager, FmtxSceneOffsetMenu);
+            return true;
+        }
     }
     return false;
 }
@@ -660,7 +1006,7 @@ static bool vfoev(void* ctx, SceneManagerEvent ev) {
     }
     if(ev.type == SceneManagerEventTypeBack) {
         app->frequency_hz = fmtx_vfo_accept(app->vfo);
-        (void)fmtx_config_save(app->frequency_hz, app->source, app->transmitter);
+        fmtx_save_app_config(app);
         scene_manager_previous_scene(app->scene_manager);
         return true;
     }
@@ -724,6 +1070,8 @@ static const AppSceneOnEnterCallback fmtx_on_enter_handlers[] = {
     [FmtxSceneRadioMissing] = missingin,
     [FmtxSceneSettings] = setin,
     [FmtxSceneVfo] = vfoin,
+    [FmtxSceneOffsetMenu] = offmenuin,
+    [FmtxSceneOffsetEdit] = offeditin,
     [ScAbout] = abtin,
 };
 
@@ -734,6 +1082,8 @@ static const AppSceneOnEventCallback fmtx_on_event_handlers[] = {
     [FmtxSceneRadioMissing] = missingev,
     [FmtxSceneSettings] = setev,
     [FmtxSceneVfo] = vfoev,
+    [FmtxSceneOffsetMenu] = offmenuev,
+    [FmtxSceneOffsetEdit] = offeditev,
     [ScAbout] = abtev,
 };
 
@@ -744,6 +1094,8 @@ static const AppSceneOnExitCallback fmtx_on_exit_handlers[] = {
     [FmtxSceneRadioMissing] = missingout,
     [FmtxSceneSettings] = setout,
     [FmtxSceneVfo] = vfoout,
+    [FmtxSceneOffsetMenu] = offmenuout,
+    [FmtxSceneOffsetEdit] = offeditout,
     [ScAbout] = abtout,
 };
 
