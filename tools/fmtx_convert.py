@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
 """
-flipperfm_mint.py — Адаптивный многопоточный конвертер аудио для Flipper Zero (fmtx)
-Оптимизирован под Linux Mint и прошивку fmtx Hi-Fi 25 кГц:
-  - Режим по умолчанию 25k (Hi-Fi 25 кГц): полоса 130–3600 Гц, громкость -14..-15 LUFS,
-    пики -1.5..-2.0 dBFS, 64 kbps CBR 32 kHz mono MPEG-1 Layer III (без удушения динамики и ВЧ)
-  - Запасной режим --mode 12k для узких каналов 12.5 кГц (300–3000 Гц, -17..-18.5 LUFS)
-  - 2-проходный анализ каждого трека (громкость, динамика LRA, яркость ВЧ)
-  - Чистый MPEG-1 Layer III (без Xing/reservoir/ID3) для стабильной работы fmtx
-  - Транслитерация и очистка имён файлов под FAT32 Флиппера (с защитой от коллизий)
-  - Полная проверка каждого готового MP3 по кадрам перед удалением исходника из input
+fmtx_convert.py — Cross-platform (Windows / Linux / macOS) adaptive audio converter
+for Flipper Zero FMTX Plus (Hi-Fi 25 kHz / 16 kHz DSP).
+
+Workflow:
+  1. Place this script in a folder with your music (or run it from that folder).
+  2. Lists all audio files found in the current directory and asks to press 1 (start) or 0 (exit).
+  3. Converts every track using 2-pass loudness normalization + adaptive EQ + frame-level verification
+     into clean 32 kHz Mono 64 kbps CBR MPEG-1 Layer III (no Xing/reservoir/ID3).
+  4. Moves original files safely into ./Music-Backup/ (created automatically)
+     and writes ready-to-play .mp3 files into the current folder.
 """
 
 import argparse
 import concurrent.futures
 import json
+import multiprocessing
 import os
 import re
 import shutil
@@ -21,7 +23,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-AUDIO_EXTS = {".mp3", ".m4a", ".opus", ".ogg", ".wav", ".flac", ".aac", ".webm", ".mp4", ".wma"}
+AUDIO_EXTS = {
+    ".mp3", ".m4a", ".opus", ".ogg", ".wav",
+    ".flac", ".aac", ".webm", ".mp4", ".wma",
+}
+
+BACKUP_DIR_NAME = "Music-Backup"
 
 TRANSLIT_MAP = {
     "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
@@ -32,9 +39,9 @@ TRANSLIT_MAP = {
 }
 
 
-def sanitize_filename(stem: str, keep_cyrillic: bool = False, max_len: int = 52) -> str:
+def sanitize_filename(stem: str, keep_unicode: bool = False, max_len: int = 52) -> str:
     stem = stem.replace("—", "-").replace("–", "-").replace("−", "-")
-    if not keep_cyrillic:
+    if not keep_unicode:
         out_chars = []
         for ch in stem:
             low = ch.lower()
@@ -57,15 +64,17 @@ def sanitize_filename(stem: str, keep_cyrillic: bool = False, max_len: int = 52)
 
 
 def run_cmd(cmd: list[str]) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+    kwargs: dict = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return subprocess.run(cmd, **kwargs)
 
 
 def measure_volumedetect(src: Path, af: str) -> tuple[float | None, float | None]:
@@ -81,7 +90,9 @@ def measure_volumedetect(src: Path, af: str) -> tuple[float | None, float | None
     return mean_v, max_v
 
 
-def measure_loudnorm(src: Path, pre_af: str, target_i: float, target_tp: float, target_lra: float) -> dict | None:
+def measure_loudnorm(
+    src: Path, pre_af: str, target_i: float, target_tp: float, target_lra: float
+) -> dict | None:
     af = f"{pre_af},loudnorm=I={target_i}:TP={target_tp}:LRA={target_lra}:print_format=json"
     res = run_cmd([
         "ffmpeg", "-nostdin", "-hide_banner", "-i", str(src),
@@ -106,10 +117,10 @@ def measure_loudnorm(src: Path, pre_af: str, target_i: float, target_tp: float, 
 
 def verify_output_mp3(mp3_path: Path) -> tuple[bool, str, float | None, float | None, float | None]:
     if not mp3_path.exists():
-        return False, "файл не создан", None, None, None
+        return False, "output file was not created", None, None, None
     size = mp3_path.stat().st_size
     if size <= 1024:
-        return False, f"слишком маленький размер ({size} Б)", None, None, None
+        return False, f"output file too small ({size} B)", None, None, None
 
     probe = run_cmd([
         "ffprobe", "-v", "error",
@@ -119,43 +130,57 @@ def verify_output_mp3(mp3_path: Path) -> tuple[bool, str, float | None, float | 
         str(mp3_path),
     ])
     if probe.returncode != 0:
-        return False, "ffprobe не смог прочитать файл", None, None, None
+        return False, "ffprobe failed to read output file", None, None, None
     try:
         info = json.loads(probe.stdout)
         stream = info["streams"][0]
         dur = float(info["format"]["duration"])
         if stream.get("codec_name") != "mp3":
-            return False, f"не mp3 ({stream.get('codec_name')})", None, None, None
+            return False, f"unexpected codec ({stream.get('codec_name')})", None, None, None
         if int(stream.get("channels", 0)) != 1:
-            return False, "не моно", None, None, None
+            return False, "output is not mono", None, None, None
         if dur < 0.5:
-            return False, f"слишком короткий ({dur:.2f} с)", None, None, None
+            return False, f"duration too short ({dur:.2f} s)", None, None, None
     except Exception as e:
-        return False, f"ошибка метаданных: {e}", None, None, None
+        return False, f"metadata verification error: {e}", None, None, None
 
     dec = run_cmd([
         "ffmpeg", "-nostdin", "-v", "error", "-i", str(mp3_path),
         "-f", "null", "-",
     ])
     if dec.returncode != 0 or dec.stderr.strip():
-        err_line = dec.stderr.strip().splitlines()[0] if dec.stderr.strip() else "ошибка декодера"
-        return False, f"битый поток MP3: {err_line}", None, None, dur
+        err_line = dec.stderr.strip().splitlines()[0] if dec.stderr.strip() else "decoder error"
+        return False, f"corrupted MP3 stream: {err_line}", None, None, dur
 
     mean_v, max_v = measure_volumedetect(mp3_path, "anull")
     return True, "ok", mean_v, max_v, dur
 
 
-def process_one(args_tuple: tuple[Path, Path, bool, int, str]) -> dict:
-    src, out_path, keep_input, worker_idx, mode = args_tuple
+def unique_backup_path(backup_dir: Path, filename: str) -> Path:
+    dest = backup_dir / filename
+    if not dest.exists():
+        return dest
+    stem = Path(filename).stem
+    ext = Path(filename).suffix
+    n = 2
+    while True:
+        cand = backup_dir / f"{stem}_{n}{ext}"
+        if not cand.exists():
+            return cand
+        n += 1
+
+
+def process_one(args_tuple: tuple[Path, Path, Path, int, str]) -> dict:
+    src, out_path, backup_dir, worker_idx, mode = args_tuple
     tmp_path = out_path.parent / f".converting_{os.getpid()}_{worker_idx}.mp3"
 
     try:
-        # 1. Анализ спектрального баланса (СЧ 250-1500 Гц vs верхняя середина 1600-3400 Гц)
+        # 1. Spectral balance analysis (mid 250-1500 Hz vs upper-mid 1600-3400 Hz)
         low_mean, _ = measure_volumedetect(src, "highpass=f=250:poles=2,lowpass=f=1500:poles=2")
         high_mean, _ = measure_volumedetect(src, "highpass=f=1600:poles=2,lowpass=f=3400:poles=2")
 
         if low_mean is None or high_mean is None:
-            return {"src": src.name, "ok": False, "msg": "не удалось проанализировать аудио (файл битый?)"}
+            return {"src": src.name, "ok": False, "msg": "failed to analyze audio (corrupted file?)"}
 
         hi_diff = high_mean - low_mean
 
@@ -172,7 +197,7 @@ def process_one(args_tuple: tuple[Path, Path, bool, int, str]) -> dict:
                 profile, eq_gain, target_i, target_tp, lim_val = "12K-NORM", -1.0, -17.0, -4.0, 0.630
             pre_af = f"highpass=f=300:poles=2,lowpass=f=3000:poles=2,equalizer=f=2400:t=q:w=1.0:g={eq_gain}"
         else:
-            # Режим 25k (Hi-Fi 25 кГц): полная полоса 130–3600 Гц, сочная громкость без пережатия, 64 kbps CBR
+            # 25k Hi-Fi profile: 130-3600 Hz, punchy loudness without over-compression, 64 kbps CBR
             bitrate = "64k"
             peak_guard_db = -0.8
             peak_target_db = -1.5
@@ -188,10 +213,10 @@ def process_one(args_tuple: tuple[Path, Path, bool, int, str]) -> dict:
             if eq_gain < 0.0:
                 pre_af += f",equalizer=f=2600:t=q:w=1.1:g={eq_gain}"
 
-        # 2. Первый проход loudnorm для анализа динамики (LRA)
+        # 2. First-pass loudnorm measurement (dynamics / LRA)
         ln = measure_loudnorm(src, pre_af, target_i, target_tp, target_lra)
         if ln is None:
-            return {"src": src.name, "ok": False, "msg": "ошибка 1-го прохода loudnorm"}
+            return {"src": src.name, "ok": False, "msg": "1st-pass loudnorm measurement failed"}
 
         lra_val = float(ln["input_lra"])
         if lra_val > (9.0 if mode == "12k" else 11.0):
@@ -201,8 +226,7 @@ def process_one(args_tuple: tuple[Path, Path, bool, int, str]) -> dict:
             if ln2 is not None:
                 ln = ln2
 
-        # 3. Кодирование: 2-проходный линейный loudnorm + мягкий лимитер
-        # MPEG-1 Layer III (32000 Hz = ровно 4x от 8000 Hz DSP в fmtx, mono, CBR, без Xing/reservoir/ID3)
+        # 3. Second-pass linear loudnorm + soft limiter -> clean 32 kHz Mono CBR MPEG-1 Layer III
         extra_trim_db = 0.0
         final_mean = None
         final_max = None
@@ -233,7 +257,7 @@ def process_one(args_tuple: tuple[Path, Path, bool, int, str]) -> dict:
             ])
             if enc.returncode != 0:
                 tmp_path.unlink(missing_ok=True)
-                return {"src": src.name, "ok": False, "msg": f"ошибка ffmpeg: {enc.stderr.strip()}"}
+                return {"src": src.name, "ok": False, "msg": f"ffmpeg error: {enc.stderr.strip()}"}
 
             ok, reason, mean_v, max_v, dur = verify_output_mp3(tmp_path)
             if not ok:
@@ -247,17 +271,26 @@ def process_one(args_tuple: tuple[Path, Path, bool, int, str]) -> dict:
                 continue
             break
 
-        shutil.move(str(tmp_path), str(out_path))
+        # 4. Move original into Music-Backup BEFORE moving converted file into place
+        backup_dest = unique_backup_path(backup_dir, src.name)
+        shutil.move(str(src), str(backup_dest))
+
+        try:
+            shutil.move(str(tmp_path), str(out_path))
+        except Exception:
+            # Rollback backup if moving output fails
+            if not src.exists() and backup_dest.exists():
+                shutil.move(str(backup_dest), str(src))
+            raise
+
         if not out_path.exists() or out_path.stat().st_size <= 1024:
-            return {"src": src.name, "ok": False, "msg": "не удалось сохранить итоговый файл"}
+            return {"src": src.name, "ok": False, "msg": "failed to write final output file"}
 
         out_size_kb = out_path.stat().st_size / 1024.0
-        if not keep_input:
-            src.unlink(missing_ok=True)
-
         return {
             "src": src.name,
             "out": out_path.name,
+            "backup": backup_dest.name,
             "ok": True,
             "profile": profile,
             "hi_diff": hi_diff,
@@ -268,53 +301,140 @@ def process_one(args_tuple: tuple[Path, Path, bool, int, str]) -> dict:
         }
     except Exception as e:
         tmp_path.unlink(missing_ok=True)
-        return {"src": src.name, "ok": False, "msg": f"исключение: {e}"}
+        return {"src": src.name, "ok": False, "msg": f"exception: {e}"}
     finally:
         tmp_path.unlink(missing_ok=True)
 
 
+def prompt_start() -> bool:
+    while True:
+        try:
+            choice = input("\nPress 1 to start conversion, 0 to exit: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nCancelled.")
+            return False
+        if choice == "1":
+            return True
+        if choice == "0":
+            print("Exited. No files were modified.")
+            return False
+        print("Invalid input. Please enter 1 to start or 0 to exit.")
+
+
+def pause_on_windows() -> None:
+    if os.name == "nt" and sys.stdin.isatty():
+        try:
+            input("\nPress Enter to close...")
+        except (EOFError, KeyboardInterrupt):
+            pass
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Адаптивная перекодировка треков для Flipper Zero fmtx")
-    parser.add_argument("--dir", default=str(Path.home() / "flipperfm"), help="Базовая папка (по умолчанию ~/flipperfm)")
-    parser.add_argument("--mode", choices=("25k", "12k"), default="25k", help="Профиль: 25k (Hi-Fi 25 кГц, по умолч.) или 12k (узкий)")
-    parser.add_argument("--jobs", type=int, default=os.cpu_count() or 4, help="Число потоков")
-    parser.add_argument("--keep-cyrillic", action="store_true", help="Не переводить имена файлов в латиницу")
-    parser.add_argument("--keep-input", action="store_true", help="Не удалять исходники из input после успеха")
+    parser = argparse.ArgumentParser(
+        description="Cross-platform audio converter for Flipper Zero FMTX Plus (Hi-Fi 25 kHz / 16 kHz DSP)"
+    )
+    parser.add_argument(
+        "dir",
+        nargs="?",
+        default=None,
+        help="Target folder with audio files (defaults to current working directory)",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("25k", "12k"),
+        default="25k",
+        help="Audio profile: 25k (Hi-Fi 25 kHz Wide, default) or 12k (12.5 kHz Narrow)",
+    )
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=max(1, os.cpu_count() or 4),
+        help="Number of parallel worker processes",
+    )
+    parser.add_argument(
+        "--keep-unicode",
+        action="store_true",
+        help="Keep original Unicode characters in output filenames instead of transliterating to ASCII",
+    )
+    parser.add_argument(
+        "-y", "--yes",
+        action="store_true",
+        help="Skip interactive confirmation prompt",
+    )
     args = parser.parse_args()
 
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
-        print("[ERR] Не найден ffmpeg/ffprobe. Установи: sudo apt update && sudo apt install -y ffmpeg")
+        print("[ERROR] ffmpeg / ffprobe not found in PATH.")
+        if os.name == "nt":
+            print("  Install on Windows: winget install Gyan.FFmpeg  (then restart terminal)")
+        else:
+            print("  Install on Linux:   sudo apt update && sudo apt install -y ffmpeg")
+            print("  Install on macOS:   brew install ffmpeg")
+        pause_on_windows()
         return 1
 
-    base_dir = Path(args.dir).expanduser().resolve()
-    in_dir = base_dir / "input"
-    out_dir = base_dir / "output"
-    in_dir.mkdir(parents=True, exist_ok=True)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    work_dir = Path(args.dir).expanduser().resolve() if args.dir else Path.cwd().resolve()
+    if not work_dir.is_dir():
+        print(f"[ERROR] Folder does not exist: {work_dir}")
+        pause_on_windows()
+        return 1
 
     files = sorted(
-        p for p in in_dir.iterdir()
-        if p.is_file() and p.suffix.lower() in AUDIO_EXTS and not p.name.startswith(".")
+        p for p in work_dir.iterdir()
+        if p.is_file()
+        and p.suffix.lower() in AUDIO_EXTS
+        and not p.name.startswith(".")
     )
 
+    fmt_desc = (
+        "32 kHz Mono 64 kbps CBR (130-3600 Hz, Hi-Fi 25 kHz)"
+        if args.mode == "25k"
+        else "32 kHz Mono 48 kbps CBR (300-3000 Hz, Narrow 12.5 kHz)"
+    )
+
+    print("=" * 68)
+    print("  Flipper Zero FMTX Plus — Audio Converter")
+    print("=" * 68)
+    print(f"  Folder:  {work_dir}")
+    print(f"  Backup:  {work_dir / BACKUP_DIR_NAME}")
+    print(f"  Mode:    {args.mode} | {fmt_desc}")
+    print(f"  Workers: {args.jobs}")
+    print("=" * 68)
+
     if not files:
-        print(f"Папка input пуста: {in_dir}")
+        print("\nNo audio files found in this folder.")
+        print(f"Supported formats: {', '.join(sorted(AUDIO_EXTS))}")
+        pause_on_windows()
         return 0
+
+    print(f"\nFound {len(files)} audio file(s):\n")
+    for idx, p in enumerate(files, 1):
+        size_mb = p.stat().st_size / (1024 * 1024)
+        print(f"  {idx:3d}. {p.name} ({size_mb:.2f} MB)")
+
+    print(f"\nOriginals will be moved to '{BACKUP_DIR_NAME}/'.")
+    print("Converted Flipper-ready .mp3 files will be saved in this folder.")
+
+    if not args.yes and not prompt_start():
+        pause_on_windows()
+        return 0
+
+    backup_dir = work_dir / BACKUP_DIR_NAME
+    backup_dir.mkdir(parents=True, exist_ok=True)
 
     used_names: set[str] = set()
     tasks = []
     for idx, src in enumerate(files):
-        base = sanitize_filename(src.stem, keep_cyrillic=args.keep_cyrillic)
+        base = sanitize_filename(src.stem, keep_unicode=args.keep_unicode)
         candidate = base
         suffix_num = 2
         while candidate.lower() in used_names:
             candidate = f"{base[:48]}_{suffix_num}"
             suffix_num += 1
         used_names.add(candidate.lower())
-        tasks.append((src, out_dir / f"{candidate}.mp3", args.keep_input, idx, args.mode))
+        tasks.append((src, work_dir / f"{candidate}.mp3", backup_dir, idx, args.mode))
 
-    fmt_desc = "32kHz Mono 64kbps CBR (130-3600Hz, Hi-Fi 25k)" if args.mode == "25k" else "32kHz Mono 48kbps CBR (300-3000Hz, 12.5k)"
-    print(f"[*] Треков: {len(files)} | Потоков: {args.jobs} | Режим: {args.mode} | {fmt_desc}")
+    print(f"\n[*] Converting {len(files)} track(s)...\n")
 
     ok_list = []
     err_list = []
@@ -324,28 +444,22 @@ def main() -> int:
             if res["ok"]:
                 ok_list.append(res)
                 print(
-                    f"  [OK] [{res['profile']:14s}] {res['out']} "
+                    f"  [OK]  [{res['profile']:14s}] {res['out']} "
                     f"({res['size_kb']:.0f} KB | mean {res['mean_db']:.1f} dB | peak {res['max_db']:.1f} dB)"
                 )
             else:
                 err_list.append(res)
-                print(f"  [ERR] {res['src']} -> {res['msg']} (оставлен в input)")
+                print(f"  [ERR] {res['src']} -> {res['msg']} (left untouched)")
 
-    report_path = base_dir / "report.txt"
-    with report_path.open("w", encoding="utf-8") as rep:
-        rep.write(f"Режим: {args.mode} | Успешно: {len(ok_list)} | Ошибок: {len(err_list)}\n\n")
-        for r in ok_list:
-            rep.write(
-                f"OK  | {r['profile']:14s} | mean={r['mean_db']:5.1f}dB peak={r['max_db']:5.1f}dB "
-                f"| {r['size_kb']:6.0f}KB | {r['src']} -> {r['out']}\n"
-            )
-        for r in err_list:
-            rep.write(f"ERR | {r['src']} | {r['msg']}\n")
+    print("\n" + "=" * 68)
+    print(f"  Done! Converted: {len(ok_list)} | Failed: {len(err_list)}")
+    print(f"  Originals backed up to: {backup_dir}")
+    print("=" * 68)
 
-    print(f"\nГотово! Успешно: {len(ok_list)} | Ошибок: {len(err_list)}")
-    print(f"Отчёт сохранён: {report_path}")
+    pause_on_windows()
     return 0 if not err_list else 2
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()
     sys.exit(main())
