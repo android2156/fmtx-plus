@@ -8,6 +8,10 @@ An upgraded fork of [yo3gnd/fmtx](https://github.com/yo3gnd/fmtx) engineered to 
 
 ## English
 
+> [!WARNING]
+> **Disconnect Flipper Zero from your phone (turn off Bluetooth) before transmitting!**
+> While Flipper Zero is connected to a phone over Bluetooth (Flipper Mobile App / BLE), RF transmission in `fmtx-plus` will not start. Turn off Bluetooth on Flipper (or disconnect the phone), then start playback again.
+
 > [!IMPORTANT]
 > **Convert ALL your tracks with `tools/fmtx_convert.py` before copying them to your Flipper Zero!**
 > Raw MP3 files (VBR, Xing headers, ID3 tags, 44.1/48 kHz stereo, inconsistent loudness) will sound quiet, distorted, or trigger decoder errors on Flipper Zero.
@@ -73,6 +77,9 @@ Compiled binary will appear at `dist/fmtx.fap`.
 ---
 
 ## Русский
+> [!WARNING]
+> **Отключите Flipper Zero от телефона (выключите Bluetooth) перед запуском передачи!**
+> Если Флиппер подключён к телефону по Bluetooth (Flipper Mobile App / BLE), передача в `fmtx-plus` не запустится. Выключите Bluetooth на Флиппере (быстрее всего через Quick Settings по `Up`) или разорвите связь с телефоном — после этого передача стартует нормально.
 
 > [!IMPORTANT]
 > **Обязательно прогоняйте ВСЕ треки через `tools/fmtx_convert.py` перед заливкой на Flipper Zero!**
