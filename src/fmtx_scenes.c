@@ -504,6 +504,131 @@ static void spout(void* x) {
     view_set_input_callback(a->playback_view, playinput);
 }
 
+void btwarn_draw(Canvas* canvas, void* model) {
+    BtWarnModel* m = model;
+    canvas_clear(canvas);
+    canvas_set_color(canvas, ColorBlack);
+    canvas_set_font(canvas, FontPrimary);
+    canvas_draw_str_aligned(
+        canvas, 64, 2, AlignCenter, AlignTop, "Disable Bluetooth!");
+    canvas_draw_line(canvas, 6, 14, 122, 14);
+    canvas_set_font(canvas, FontSecondary);
+    canvas_draw_str_aligned(
+        canvas, 64, 18, AlignCenter, AlignTop, "Disconnect phone BLE");
+    canvas_draw_str_aligned(
+        canvas, 64, 28, AlignCenter, AlignTop, "or TX will not start");
+    if(m->holding) {
+        uint8_t fill = (uint8_t)((m->progress * 96U) / 100U);
+        canvas_draw_frame(canvas, 14, 40, 100, 9);
+        if(fill > 0U) {
+            canvas_draw_box(canvas, 16, 42, fill, 5);
+        }
+    } else {
+        canvas_draw_str_aligned(
+            canvas, 64, 40, AlignCenter, AlignTop, "Hold < 3s: don't show");
+    }
+    elements_button_left(canvas, "3s:Off");
+    elements_button_center(canvas, "OK");
+}
+
+bool btwarn_input(InputEvent* ev, void* ctx) {
+    App* app = ctx;
+    if(!ev) return false;
+    if(ev->key == InputKeyOk && ev->type == InputTypeShort) {
+        view_dispatcher_send_custom_event(app->dispatcher, FmtxBtWarnOk);
+        return true;
+    }
+    if(ev->key == InputKeyLeft) {
+        if(ev->type == InputTypePress) {
+            app->bt_warn_holding = true;
+            app->bt_warn_hold_tick = furi_get_tick();
+            with_view_model(
+                app->bt_warn_view,
+                BtWarnModel * m,
+                {
+                    m->holding = true;
+                    m->progress = 0;
+                },
+                true);
+        } else if(ev->type == InputTypeRelease) {
+            app->bt_warn_holding = false;
+            with_view_model(
+                app->bt_warn_view,
+                BtWarnModel * m,
+                {
+                    m->holding = false;
+                    m->progress = 0;
+                },
+                true);
+        }
+        return true;
+    }
+    return false;
+}
+
+static void btwarnin(void* ctx) {
+    App* app = ctx;
+    app->bt_warn_holding = false;
+    with_view_model(
+        app->bt_warn_view,
+        BtWarnModel * m,
+        {
+            m->holding = false;
+            m->progress = 0;
+        },
+        true);
+    view_dispatcher_switch_to_view(app->dispatcher, FmtxViewBtWarn);
+}
+
+static bool btwarnev(void* ctx, SceneManagerEvent ev) {
+    App* app = ctx;
+    if(ev.type == SceneManagerEventTypeCustom && ev.event == FmtxBtWarnOk) {
+        app->bt_warn_holding = false;
+        scene_manager_search_and_switch_to_another_scene(app->scene_manager, ScMain);
+        return true;
+    }
+    if(ev.type == SceneManagerEventTypeTick && app->bt_warn_holding) {
+        uint32_t elapsed = furi_get_tick() - app->bt_warn_hold_tick;
+        uint32_t target = furi_ms_to_ticks(3000U);
+        if(target == 0U) target = 1U;
+        if(elapsed >= target) {
+            app->bt_warn_holding = false;
+            app->bt_warn_enabled = false;
+            fmtx_bt_warn_save(false);
+            scene_manager_search_and_switch_to_another_scene(app->scene_manager, ScMain);
+            return true;
+        }
+        uint8_t pct = (uint8_t)((elapsed * 100U) / target);
+        with_view_model(
+            app->bt_warn_view,
+            BtWarnModel * m,
+            {
+                m->holding = true;
+                m->progress = pct;
+            },
+            true);
+        return true;
+    }
+    if(ev.type == SceneManagerEventTypeBack) {
+        view_dispatcher_stop(app->dispatcher);
+        return true;
+    }
+    return false;
+}
+
+static void btwarnout(void* ctx) {
+    App* app = ctx;
+    app->bt_warn_holding = false;
+    with_view_model(
+        app->bt_warn_view,
+        BtWarnModel * m,
+        {
+            m->holding = false;
+            m->progress = 0;
+        },
+        false);
+}
+
 static void radiodialogcb(DialogExResult result, void* ctx) {
     App* app = ctx;
     if(result == DialogExResultCenter)
@@ -528,7 +653,7 @@ static bool missingev(void* ctx, SceneManagerEvent ev) {
         return true;
     }
     if(ev.type == SceneManagerEventTypeBack) {
-        scene_manager_previous_scene(app->scene_manager);
+        scene_manager_search_and_switch_to_previous_scene(app->scene_manager, ScMain);
         return true;
     }
     return false;
@@ -651,6 +776,16 @@ static void sourcecb(VariableItem* item) {
     app->source = variable_item_get_current_value_index(item);
     variable_item_set_current_value_text(item, source_names[app->source]);
     fmtx_save_app_config(app);
+}
+
+static const char* bt_warn_names[] = {"Off", "On"};
+
+static void btwarntogglecb(VariableItem* item) {
+    App* app = variable_item_get_context(item);
+    app->bt_warn_enabled = (variable_item_get_current_value_index(item) != 0U);
+    variable_item_set_current_value_text(
+        item, bt_warn_names[app->bt_warn_enabled ? 1 : 0]);
+    fmtx_bt_warn_save(app->bt_warn_enabled);
 }
 
 static void transmittercb(VariableItem* item) {
@@ -953,6 +1088,10 @@ static void setin(void* ctx) {
         item = variable_item_list_add(app->settings_menu, "FIX Int Offset", 0, NULL, app);
         variable_item_set_current_value_text(item, off_buf);
     }
+    item = variable_item_list_add(app->settings_menu, "BT Warning", 2, btwarntogglecb, app);
+    variable_item_set_current_value_index(item, app->bt_warn_enabled ? 1 : 0);
+    variable_item_set_current_value_text(
+        item, bt_warn_names[app->bt_warn_enabled ? 1 : 0]);
     variable_item_list_set_enter_callback(app->settings_menu, settingscb, app);
     view_dispatcher_switch_to_view(app->dispatcher, FmtxViewSettings);
 }
@@ -1073,6 +1212,7 @@ static const AppSceneOnEnterCallback fmtx_on_enter_handlers[] = {
     [FmtxSceneOffsetMenu] = offmenuin,
     [FmtxSceneOffsetEdit] = offeditin,
     [ScAbout] = abtin,
+    [FmtxSceneBtWarning] = btwarnin,
 };
 
 static const AppSceneOnEventCallback fmtx_on_event_handlers[] = {
@@ -1085,6 +1225,7 @@ static const AppSceneOnEventCallback fmtx_on_event_handlers[] = {
     [FmtxSceneOffsetMenu] = offmenuev,
     [FmtxSceneOffsetEdit] = offeditev,
     [ScAbout] = abtev,
+    [FmtxSceneBtWarning] = btwarnev,
 };
 
 static const AppSceneOnExitCallback fmtx_on_exit_handlers[] = {
@@ -1097,6 +1238,7 @@ static const AppSceneOnExitCallback fmtx_on_exit_handlers[] = {
     [FmtxSceneOffsetMenu] = offmenuout,
     [FmtxSceneOffsetEdit] = offeditout,
     [ScAbout] = abtout,
+    [FmtxSceneBtWarning] = btwarnout,
 };
 
 const SceneManagerHandlers scenes = {

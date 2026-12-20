@@ -33,6 +33,7 @@ typedef struct {
     View* playback_view;
     View* vfo_view;
     View* offset_edit_view;
+    View* bt_warn_view;
     Play* playback;
     FmtxVfo* vfo;
     FuriString* path;
@@ -55,11 +56,16 @@ typedef struct {
     uint32_t cal_actual_hz;
     uint8_t error_streak;
     bool shuffle;
+    bool bt_warn_enabled;
+    bool bt_warn_holding;
+    uint32_t bt_warn_hold_tick;
 } App;
 
 void fmtx_config_load(uint32_t* hz, FmtxSource* source, FmtxRadio* transmitter, bool* shuffle, int32_t* ext_off, int32_t* int_off);
 bool fmtx_config_save(uint32_t hz, FmtxSource source, FmtxRadio transmitter, bool shuffle, int32_t ext_off, int32_t int_off);
 void fmtx_save_app_config(const App* app);
+bool fmtx_bt_warn_load(void);
+void fmtx_bt_warn_save(bool enabled);
 int32_t flipper_zero_fmtx_app(void* ctx);
 
 #endif

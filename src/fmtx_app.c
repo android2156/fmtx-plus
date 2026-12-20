@@ -151,6 +151,21 @@ bool fmtx_config_save(
     return ok;
 }
 
+bool fmtx_bt_warn_load(void) {
+    uint8_t enabled = 1U;
+    if(!saved_struct_load(
+           APP_DATA_PATH("bt-warn.bin"), &enabled, sizeof(enabled), 0x42, 1)) {
+        return true;
+    }
+    return enabled != 0U;
+}
+
+void fmtx_bt_warn_save(bool enabled) {
+    uint8_t val = enabled ? 1U : 0U;
+    (void)saved_struct_save(
+        APP_DATA_PATH("bt-warn.bin"), &val, sizeof(val), 0x42, 1);
+}
+
 void fmtx_save_app_config(const App* app) {
     if(!app) return;
     (void)fmtx_config_save(
@@ -176,18 +191,22 @@ static App* appnew(void) {
     app->playback_view = view_alloc();
     app->vfo_view = view_alloc();
     app->offset_edit_view = view_alloc();
+    app->bt_warn_view = view_alloc();
     app->playback = fmtx_playback_alloc();
     app->vfo = fmtx_vfo_alloc();
     app->path = furi_string_alloc_set(APP_ASSETS_PATH("0-chiptune.mp3"));
+    app->bt_warn_enabled = fmtx_bt_warn_load();
     fmtx_config_load(&app->frequency_hz, &app->source, &app->transmitter, &app->shuffle, &app->ext_offset_hz, &app->int_offset_hz);
     if(app->gui && app->dialogs && app->dispatcher && app->menu && app->settings_menu &&
        app->radio_dialog && app->about_widget && app->playback_view && app->vfo_view &&
-       app->offset_menu && app->offset_edit_view && app->playback && app->vfo && app->path)
+       app->offset_menu && app->offset_edit_view && app->bt_warn_view &&
+       app->playback && app->vfo && app->path)
         app->scene_manager = scene_manager_alloc(&scenes, app);
     if(!app->scene_manager) {
         if(app->path) furi_string_free(app->path);
         fmtx_vfo_free(app->vfo);
         fmtx_playback_free(app->playback);
+        if(app->bt_warn_view) view_free(app->bt_warn_view);
         if(app->offset_edit_view) view_free(app->offset_edit_view);
         if(app->vfo_view) view_free(app->vfo_view);
         if(app->playback_view) view_free(app->playback_view);
@@ -218,6 +237,10 @@ static App* appnew(void) {
     view_set_draw_callback(app->offset_edit_view, offedit_draw);
     view_set_input_callback(app->offset_edit_view, offedit_input);
     view_set_context(app->offset_edit_view, app);
+    view_allocate_model(app->bt_warn_view, ViewModelTypeLocking, sizeof(BtWarnModel));
+    view_set_draw_callback(app->bt_warn_view, btwarn_draw);
+    view_set_input_callback(app->bt_warn_view, btwarn_input);
+    view_set_context(app->bt_warn_view, app);
     fmtx_playback_set_offsets(app->playback, app->ext_offset_hz, app->int_offset_hz);
     widget_add_text_scroll_element(app->about_widget, 0, 0, 128, 52, abttext);
     widget_add_button_element(app->about_widget, GuiButtonTypeLeft, "Back", abtback, app);
@@ -234,6 +257,7 @@ static App* appnew(void) {
     view_dispatcher_add_view(app->dispatcher, FmtxViewVfo, app->vfo_view);
     view_dispatcher_add_view(app->dispatcher, FmtxViewOffsetMenu, submenu_get_view(app->offset_menu));
     view_dispatcher_add_view(app->dispatcher, FmtxViewOffsetEdit, app->offset_edit_view);
+    view_dispatcher_add_view(app->dispatcher, FmtxViewBtWarn, app->bt_warn_view);
     view_dispatcher_add_view(app->dispatcher, VAbout, widget_get_view(app->about_widget));
     view_dispatcher_attach_to_gui(app->dispatcher, app->gui, ViewDispatcherTypeFullscreen);
 
@@ -247,6 +271,7 @@ static void appfree(App* app) {
     view_dispatcher_remove_view(app->dispatcher, VPlay);
     view_dispatcher_remove_view(app->dispatcher, FmtxViewSettings);
     view_dispatcher_remove_view(app->dispatcher, FmtxViewRadioDialog);
+    view_dispatcher_remove_view(app->dispatcher, FmtxViewBtWarn);
     view_dispatcher_remove_view(app->dispatcher, FmtxViewOffsetEdit);
     view_dispatcher_remove_view(app->dispatcher, FmtxViewOffsetMenu);
     view_dispatcher_remove_view(app->dispatcher, FmtxViewVfo);
@@ -260,6 +285,7 @@ static void appfree(App* app) {
     widget_free(app->about_widget);
     view_free(app->playback_view);
     view_free(app->vfo_view);
+    view_free(app->bt_warn_view);
     view_free(app->offset_edit_view);
     fmtx_playback_free(app->playback);
     fmtx_vfo_free(app->vfo);
@@ -273,7 +299,11 @@ int32_t flipper_zero_fmtx_app(void* ctx) {
     UNUSED(ctx);
     App* app = appnew();
     if(!app) return 255;
-    scene_manager_next_scene(app->scene_manager, startup_animation_due() ? ScBoot : ScMain);
+    if(app->bt_warn_enabled) {
+        scene_manager_next_scene(app->scene_manager, FmtxSceneBtWarning);
+    } else {
+        scene_manager_next_scene(app->scene_manager, startup_animation_due() ? ScBoot : ScMain);
+    }
     view_dispatcher_run(app->dispatcher);
     appfree(app);
 

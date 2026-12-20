@@ -13,6 +13,7 @@ typedef enum {
     FmtxSceneOffsetMenu,
     FmtxSceneOffsetEdit,
     ScAbout,
+    FmtxSceneBtWarning,
     ScCount,
 } Scn;
 
@@ -24,6 +25,7 @@ typedef enum {
     FmtxViewVfo,
     FmtxViewOffsetMenu,
     FmtxViewOffsetEdit,
+    FmtxViewBtWarn,
     VAbout,
 } ViewId;
 
@@ -46,6 +48,10 @@ typedef enum {
 typedef enum {
     FmtxRadioDialogOk,
 } FmtxRadioDialogEvent;
+
+typedef enum {
+    FmtxBtWarnOk,
+} FmtxBtWarnEvent;
 
 typedef enum {
     FmtxVfoDone,
@@ -83,6 +89,11 @@ typedef struct {
     bool is_actual;
 } OffsetEditModel;
 
+typedef struct {
+    bool holding;
+    uint8_t progress;
+} BtWarnModel;
+
 extern const SceneManagerHandlers scenes;
 extern const char abttext[];
 
@@ -92,6 +103,8 @@ void vfodraw(Canvas* canvas, void* model);
 bool vfoinput(InputEvent* ev, void* ctx);
 void offedit_draw(Canvas* canvas, void* model);
 bool offedit_input(InputEvent* ev, void* ctx);
+void btwarn_draw(Canvas* canvas, void* model);
+bool btwarn_input(InputEvent* ev, void* ctx);
 void abtback(GuiButtonType b, InputType t, void* ctx);
 
 #endif
