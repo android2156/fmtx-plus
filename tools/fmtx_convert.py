@@ -197,21 +197,30 @@ def process_one(args_tuple: tuple[Path, Path, Path, int, str]) -> dict:
                 profile, eq_gain, target_i, target_tp, lim_val = "12K-NORM", -1.0, -17.0, -4.0, 0.630
             pre_af = f"highpass=f=300:poles=2,lowpass=f=3000:poles=2,equalizer=f=2400:t=q:w=1.0:g={eq_gain}"
         else:
-            # 25k Hi-Fi profile: 130-3600 Hz, punchy loudness without over-compression, 64 kbps CBR
+            # 25k Hi-Fi Clean profile (v2.1):
+            # - Clean 140-3600 Hz FM passband (stays inside radio IF filter, no bass mud or >3.6 kHz swirl)
+            # - No mid-scoop or bass boost; only subtle +1.2 dB vocal presence @ 2200 Hz on normal tracks
+            # - Open dynamics (LRA 9.0, gentler +DYN > 13.0) so tracks stay lively without sounding flat
             bitrate = "64k"
             peak_guard_db = -0.8
             peak_target_db = -1.5
-            target_lra = 7.5
+            target_lra = 9.0
             if hi_diff > -3.5:
-                profile, eq_gain, target_i, target_tp, lim_val = "25K-HARSH", -2.0, -15.0, -2.0, 0.794
+                profile, eq_freq, eq_q, eq_gain, target_i, target_tp, lim_val = (
+                    "25K-HARSH", 2600, 1.1, -1.5, -15.0, -2.0, 0.794
+                )
             elif hi_diff > -6.5:
-                profile, eq_gain, target_i, target_tp, lim_val = "25K-BRIGHT", -1.0, -14.5, -1.8, 0.812
+                profile, eq_freq, eq_q, eq_gain, target_i, target_tp, lim_val = (
+                    "25K-BRIGHT", 2600, 1.1, 0.0, -14.5, -1.8, 0.812
+                )
             else:
-                profile, eq_gain, target_i, target_tp, lim_val = "25K-NORM", 0.0, -14.0, -1.5, 0.841
+                profile, eq_freq, eq_q, eq_gain, target_i, target_tp, lim_val = (
+                    "25K-NORM", 2200, 0.8, 1.2, -14.0, -1.5, 0.841
+                )
 
-            pre_af = "highpass=f=130:poles=2,lowpass=f=3600:poles=2"
-            if eq_gain < 0.0:
-                pre_af += f",equalizer=f=2600:t=q:w=1.1:g={eq_gain}"
+            pre_af = "highpass=f=140:poles=2,lowpass=f=3600:poles=2"
+            if eq_gain != 0.0:
+                pre_af += f",equalizer=f={eq_freq}:t=q:w={eq_q}:g={eq_gain}"
 
         # 2. First-pass loudnorm measurement (dynamics / LRA)
         ln = measure_loudnorm(src, pre_af, target_i, target_tp, target_lra)
@@ -219,9 +228,12 @@ def process_one(args_tuple: tuple[Path, Path, Path, int, str]) -> dict:
             return {"src": src.name, "ok": False, "msg": "1st-pass loudnorm measurement failed"}
 
         lra_val = float(ln["input_lra"])
-        if lra_val > (9.0 if mode == "12k" else 11.0):
+        if lra_val > (9.0 if mode == "12k" else 13.0):
             profile += "+DYN"
-            pre_af += ",acompressor=threshold=-20dB:ratio=2.5:attack=12:release=140:makeup=1.5"
+            if mode == "12k":
+                pre_af += ",acompressor=threshold=-20dB:ratio=2.5:attack=12:release=140:makeup=1.5"
+            else:
+                pre_af += ",acompressor=threshold=-21dB:ratio=2.0:attack=15:release=160:makeup=1.0"
             ln2 = measure_loudnorm(src, pre_af, target_i, target_tp, target_lra)
             if ln2 is not None:
                 ln = ln2
